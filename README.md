@@ -79,7 +79,7 @@ docker run -v ./tollbooth.config.yaml:/app/tollbooth.config.yaml \
   ghcr.io/x402-tollbooth/gateway:latest
 ```
 
-Available tags: `latest`, `0.5.0` / `0.5`, or a specific commit SHA.
+Images are multi-arch (`linux/amd64`, `linux/arm64`) with tags `latest`, `1.3.0` and `1.3`. Release images ship with an SBOM and are signed with keyless Cosign; see [Docker image](docs/deploy/docker.md) for verification.
 
 ## Features
 

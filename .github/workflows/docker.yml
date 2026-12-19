@@ -1,45 +1,169 @@
 name: Docker
 
+# Builds the multi-arch (linux/amd64, linux/arm64) container image for a release
+# tag, publishes it to GHCR with an embedded SPDX SBOM and BuildKit provenance,
+# signs the image digest with keyless Cosign and attests GitHub build provenance.
+#
+# Verification instructions for consumers: docs/deploy/docker.md
+
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+# Deny by default; the job below grants only what it needs.
+permissions: {}
+
+concurrency:
+  # Serialize runs for the same tag and never cancel a release in flight.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
+    name: Build, publish and sign image
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
-
+      packages: write # Push the image to GHCR.
+      id-token: write # Sign the image with Cosign and attest provenance (Sigstore OIDC).
+      attestations: write # Store the build-provenance attestation.
+      artifact-metadata: write # Record the image in GitHub's artifact metadata storage.
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          registry: ${{ env.REGISTRY }}
+          persist-credentials: false
+
+      # npm publishes whatever package.json says; make the image agree with the tag.
+      - name: Check tag matches package.json version
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [[ "${GITHUB_REF_NAME#v}" != "$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package.json version $version"
+            exit 1
+          fi
+
+      # GHCR requires a lowercase repository path.
+      - name: Resolve image name
+        id: image
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract metadata (tags, labels)
+      # `latest` is added automatically for stable versions only, never for
+      # prereleases such as v1.4.0-rc.1.
+      - name: Extract metadata (tags, labels, annotations)
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        env:
+          # GHCR reads the package description and source link from the index.
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: manifest,index
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ steps.image.outputs.name }}
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
 
+      # No build cache: a release must not read entries that other refs wrote.
       - name: Build and push
-        uses: docker/build-push-action@v6
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          # Per-platform SPDX SBOM and SLSA provenance are stored in the image
+          # index, so the Cosign signature over the index digest covers them.
+          # The SBOM scanner is pinned by digest (stable-1 as of 2026-12-19).
+          sbom: generator=docker/buildkit-syft-scanner@sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430
+          provenance: mode=max
+
+      # Work with the immutable digest from here on, never a mutable tag.
+      - name: Resolve image digest
+        id: digest
+        env:
+          IMAGE_NAME: ${{ steps.image.outputs.name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || {
+            echo "::error::Expected a sha256 digest from the build, got '$DIGEST'"
+            exit 1
+          }
+          echo "reference=${IMAGE_NAME}@${DIGEST}" >> "$GITHUB_OUTPUT"
+
+      - name: Check platforms and smoke-test the published image
+        env:
+          IMAGE: ${{ steps.digest.outputs.reference }}
+        run: |
+          docker buildx imagetools inspect "$IMAGE" --format '{{ json .Image }}' \
+            | jq -e 'has("linux/amd64") and has("linux/arm64")'
+          for platform in linux/amd64 linux/arm64; do
+            echo "::group::$platform"
+            output=$(docker run --rm --platform "$platform" "$IMAGE" help)
+            grep -q '^Usage:' <<< "$output"
+            echo "::endgroup::"
+          done
+
+      - name: Export SPDX SBOMs
+        env:
+          IMAGE: ${{ steps.digest.outputs.reference }}
+        run: |
+          sbom_dir="$RUNNER_TEMP/sboms"
+          mkdir -p "$sbom_dir"
+          docker buildx imagetools inspect "$IMAGE" --format '{{ json .SBOM }}' > "$sbom_dir/all.json"
+          for platform in linux/amd64 linux/arm64; do
+            jq -e --arg p "$platform" '.[$p].SPDX' "$sbom_dir/all.json" \
+              > "$sbom_dir/sbom-${platform//\//-}.spdx.json"
+          done
+          rm "$sbom_dir/all.json"
+          printf '%s\n' "$IMAGE" > "$sbom_dir/image-reference.txt"
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+      # Keyless: the Fulcio certificate binds the signature to this workflow and tag.
+      - name: Sign image
+        env:
+          IMAGE: ${{ steps.digest.outputs.reference }}
+        run: cosign sign --yes "$IMAGE"
+
+      # Fail the release if the signature does not verify against this exact
+      # workflow run; the identity is never widened to make it pass.
+      - name: Verify image signature
+        env:
+          IMAGE: ${{ steps.digest.outputs.reference }}
+        run: |
+          cosign verify \
+            --certificate-identity "https://github.com/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            "$IMAGE"
+
+      - name: Attest image build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.image.outputs.name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Retain SPDX SBOMs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-image-sboms
+          path: ${{ runner.temp }}/sboms/
+          if-no-files-found: error

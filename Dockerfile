@@ -1,5 +1,10 @@
-# Stage 1: Install dependencies and build
-FROM node:20-alpine AS builder
+# syntax=docker/dockerfile:1
+
+# Stage 1: install dependencies and build.
+# The build output is plain JavaScript and declarations, independent of the
+# target CPU architecture, so this stage always runs on the build host's native
+# platform. This avoids running tsc/esbuild under QEMU when building arm64.
+FROM --platform=$BUILDPLATFORM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293 AS builder
 
 WORKDIR /app
 
@@ -12,8 +17,9 @@ COPY tsconfig.json vitest.config.ts ./
 
 RUN npm run build
 
-# Stage 2: Production image
-FROM node:20-alpine
+# Stage 2: production image, built for each target platform so any dependency
+# with a native component resolves to the right binary.
+FROM node:20-alpine@sha256:fb4cd12c85ee03686f6af5362a0b0d56d50c58a04632e6c0fb8363f609372293
 
 WORKDIR /app
 
